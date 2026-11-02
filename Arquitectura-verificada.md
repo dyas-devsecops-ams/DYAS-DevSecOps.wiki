@@ -65,4 +65,79 @@ ArchUnit solo detecta lo que alguien escribió como regla. Si el dominio usara `
 
 ## SLO
 
-Pendiente: Antonio.
+*Sección a cargo de Antonio Benítez.*
+
+ArchUnit verifica la estructura del código antes de fusionar; el SLO verifica el comportamiento del sistema ya desplegado. Una versión puede respetar todas las reglas de dependencias y aun así ser demasiado lenta para usarse. Por eso el SLO se comprueba en cada despliegue, contra el entorno real, y si no se cumple la versión se revierte.
+
+### Cómo está escrito
+
+El SLO es código versionado en `perf/slo.js`, un script de k6. Los umbrales (*thresholds*) son el SLO:
+
+```js
+thresholds: {
+  http_req_duration: ['p(95)<500'], // el 95 % de las peticiones responde en menos de 500 ms
+  http_req_failed: ['rate<0.01'],   // menos del 1 % de las peticiones falla
+  checks: ['rate>0.99'],
+},
+```
+
+| Elemento | Valor | Por qué |
+|---|---|---|
+| Latencia | p95 < 500 ms | Se mide el percentil 95 y no el promedio: un promedio bajo puede esconder que una de cada veinte peticiones tarda varios segundos. 500 ms es el límite para que una consulta de reservas se sienta inmediata. |
+| Errores | < 1 % de peticiones fallidas | Un servicio rápido que falla no cumple. Un `409` (sala ocupada) se declara como respuesta esperada (`http.expectedStatuses`): es una regla de negocio, no una falla. |
+| *Checks* | > 99 % | Comprueba el contenido de las respuestas (200 al consultar, 201 o 409 al crear, 200 al cancelar), no solo que el servidor contestó. |
+| Carga | 20 iteraciones por segundo durante 30 s (`constant-arrival-rate`, hasta 50 usuarios virtuales) | Llegan peticiones a ritmo constante aunque el servicio se ponga lento, así que la lentitud se nota en la latencia en vez de esconderse. La prueba es corta para no alargar el pipeline; una más larga se lanza a mano con `SLO_DURACION` y `SLO_TASA`. |
+| Mezcla | 4 de cada 5 iteraciones solo consultan; 1 de cada 5 además crea y cancela una reserva | Imita el uso real: se consulta más de lo que se reserva. Lo que se crea se cancela para no dejar salas ocupadas con datos de prueba. |
+
+La consulta usa el usuario CONSULTA y la creación el usuario GESTOR; las credenciales llegan por variables de entorno desde el environment `produccion` y no aparecen en el script.
+
+### Dónde corre
+
+En el job **Desplegar y verificar** de `cd.yml`, después de la prueba de humo: `scripts/slo.sh` ejecuta k6 como contenedor de Docker Compose (`grafana/k6:2.3.0`) en la misma red que la aplicación, y guarda el resumen en `reportes/slo.txt`. Si algún umbral no se cumple, k6 termina con código 99, el paso falla, se ejecuta la **reversión automática** a la imagen anterior y el pipeline queda en rojo. El resumen se publica como artefacto `reporte-slo` aunque el paso falle.
+
+### Ejecución en verde
+
+[CD tras fusionar el PR #9](https://github.com/dyas-devsecops-ams/DYAS-DevSecOps/actions/runs/41505872020), [job Desplegar y verificar del intento 2](https://github.com/dyas-devsecops-ams/DYAS-DevSecOps/actions/runs/41505872020/job/125506718937), en el runner `dyas-mateo-vm`. Artefacto `reporte-slo`:
+
+```text
+  █ THRESHOLDS
+
+    checks
+    ✓ 'rate>0.99' rate=100.00%
+
+    http_req_duration
+    ✓ 'p(95)<500' p(95)=13.97ms
+
+    http_req_failed
+    ✓ 'rate<0.01' rate=0.00%
+
+    http_req_duration..............: avg=8.08ms  min=2.35ms med=6.98ms max=126.07ms p(90)=12.2ms  p(95)=13.97ms
+    http_req_failed................: 0.00%  0 out of 837
+    iterations.....................: 601    20.10985/s
+
+slo  ✓ [ 100% ] 00/10 VUs  30s  20.00 iters/s
+```
+
+| Umbral | Resultado | ¿Cumple? |
+|---|---|---|
+| p95 < 500 ms | 13,97 ms | Sí |
+| Errores < 1 % | 0,00 % (0 de 837 peticiones) | Sí |
+| *Checks* > 99 % | 100 % (837 de 837) | Sí |
+
+Cómo se lee:
+
+- **601 iteraciones en 30 s** (20,1 por segundo): la carga fue la que se pidió. Hicieron 837 peticiones: 601 consultas y 118 iteraciones que además crearon y cancelaron una reserva (601 + 2 × 118 = 837), cerca del 20 % que define el script. Ninguna creación chocó con otra reserva: no hubo 409.
+- **El p95 quedó más de 35 veces por debajo del umbral.** La mediana fue de 6,98 ms y la petición más lenta, de 126 ms. Bastó un solo usuario virtual a la vez (`vus max=1`): cada iteración terminó antes de que llegara la siguiente.
+- Que el margen sea tan grande no significa que el umbral sobre: protege contra regresiones como la del ejercicio 5, donde una sola consulta lenta lo rompe. El valor bajo se explica por lo que se mide: la consulta de un solo día usa índice y el BCrypt de costo 4 hace barata la autenticación de cada petición (H-02 en `docs/seguridad.md`).
+
+**Sobre el intento 1 de esa ejecución.** El [primer intento](https://github.com/dyas-devsecops-ams/DYAS-DevSecOps/actions/runs/41505872020/job/125487536291) falló en *Verificar la firma de la imagen*, antes de desplegar: el paquete de GHCR era privado y cosign no podía leerlo. La firma no estaba mal. Los pasos de despliegue, prueba de humo y SLO quedaron omitidos, así que no hubo nada que revertir. Se hizo público el paquete y el intento 2 pasó completo. No cuenta como ejecución en rojo del SLO: la prueba de carga no llegó a correr.
+
+### Ejecución en rojo (ejercicio 5)
+
+Pendiente: se completa cuando se ejecute el ejercicio 5 (una versión con una demora de 600 ms en la consulta de reservas).
+
+<!-- PENDIENTE: enlace al PR y a la ejecución de CD del ejercicio 5, fragmento del log de k6 con el umbral incumplido y el paso de reversión automática -->
+
+### Límite de esta verificación
+
+La prueba corre contra el entorno de producción, porque es el único que tenemos (ADR-002): deja reservas canceladas en la base de datos y, mientras dura, le suma carga al servicio real. Con dos entornos se correría contra el de pruebas. Además, 30 s a 20 iteraciones por segundo detecta una regresión evidente, como la demora del ejercicio 5, pero no una fuga de memoria o una degradación que aparece después de horas; para eso está la prueba larga manual.
